@@ -32,10 +32,9 @@ val extAuthorUrl: String? by project
 val extRepoUrl: String? by project
 val extUpdateUrl: String? by project
 
-val gitHash = execute("git", "rev-parse", "HEAD").take(7)
 val gitCount = execute("git", "rev-list", "--count", "HEAD").toInt()
 val verCode = gitCount
-val verName = "v$gitHash"
+val verName = project.property("extVersionName") as String
 
 
 val outputDir = file("${layout.buildDirectory.asFile.get()}/generated/proguard")
@@ -47,7 +46,8 @@ tasks.register("generateProguardRules") {
         generatedProguard.writeText(
             """
                 -dontobfuscate
-                -keep,allowoptimization class dev.brahmkshatriya.echo.extension.$extClass
+                -keep class dev.brahmkshatriya.echo.extension.$extClass { *; }
+                -keep class dev.brahmkshatriya.echo.extension.ADSoundCloudExtension { *; }
                 """.trimMargin()
         )
     }
@@ -64,11 +64,13 @@ android {
         applicationId = "dev.brahmkshatriya.echo.extension.$extId"
         minSdk = 24
         targetSdk = 36
+        versionCode = verCode
+        versionName = verName
 
         manifestPlaceholders.apply {
             put("type", "dev.brahmkshatriya.echo.${extType}")
             put("id", extId)
-            put("class_path", "dev.brahmkshatriya.echo.extension.${extClass}")
+            put("class_path", "dev.brahmkshatriya.echo.extension.ADSoundCloudExtension")
             put("version", verName)
             put("version_code", verCode.toString())
             put("icon_url", extIconUrl ?: "")
@@ -89,6 +91,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 generatedProguard.absolutePath
             )
+        }
+        debug {
+            isMinifyEnabled = false
         }
     }
 }

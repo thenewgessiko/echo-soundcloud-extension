@@ -27,7 +27,16 @@ import dev.brahmkshatriya.echo.common.models.Streamable
 import dev.brahmkshatriya.echo.common.models.Streamable.Media.Companion.toServerMedia
 import dev.brahmkshatriya.echo.common.models.Track
 import dev.brahmkshatriya.echo.common.models.User
+import dev.brahmkshatriya.echo.common.providers.GlobalSettingsProvider
 import dev.brahmkshatriya.echo.common.settings.Setting
+import dev.brahmkshatriya.echo.common.settings.SettingCategory
+import dev.brahmkshatriya.echo.common.settings.SettingOnClick
+import dev.brahmkshatriya.echo.common.settings.SettingTextInput
+import dev.brahmkshatriya.echo.extension.SoundCloudDiagnostics.Stage
+import java.util.Locale
+import java.util.concurrent.CancellationException
+import okhttp3.Call
+import okhttp3.EventListener
 import dev.brahmkshatriya.echo.common.settings.SettingSwitch
 import dev.brahmkshatriya.echo.common.settings.Settings
 import kotlinx.serialization.json.Json
@@ -42,11 +51,70 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
-class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
+open class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
     HomeFeedClient, LibraryFeedClient, LoginClient.WebView, ArtistClient,
-    PlaylistClient, RadioClient, LikeClient, FollowClient {
+    PlaylistClient, RadioClient, LikeClient, FollowClient, GlobalSettingsProvider {
 
-    private val httpClient = OkHttpClient()
+    private val diagnostics = SoundCloudDiagnostics()
+    private val httpClient = OkHttpClient.Builder()
+        .eventListenerFactory { call ->
+            val stage = call.request().tag(Stage::class.java) ?: Stage.OTHER_HTTP
+            val ticket = diagnostics.begin(stage, http = true)
+            if (ticket == null) EventListener.NONE else SoundCloudHttpDiagnostics(diagnostics, ticket)
+        }.build()
+
+    private fun call(stage: Stage, request: Request): Call {
+        syncDiagnostics()
+        return httpClient.newCall(request.newBuilder().tag(Stage::class.java, stage).build())
+    }
+
+    private var globalSettings: Settings? = null
+    override fun setGlobalSettings(globalSettings: Settings) {
+        this.globalSettings = globalSettings
+    }
+
+    protected fun hostDiagnosticLocale(): Locale? =
+        globalSettings?.getString("echo.l10n.locale")?.takeIf { it.isNotBlank() }
+            ?.let(Locale::forLanguageTag)?.takeIf { it.language.isNotBlank() }
+    protected open fun diagnosticLocale(): Locale = hostDiagnosticLocale() ?: Locale.getDefault()
+    protected open suspend fun copyDiagnosticReport(report: String): Boolean = false
+    protected open suspend fun exportDiagnosticReport(report: String): String? = null
+    @Volatile private var diagnosticStatus: String? = null
+
+    private fun syncDiagnostics() {
+        if (::setting.isInitialized) {
+            diagnostics.configure(setting.getBoolean("soundcloud_diagnostics") == true)
+        }
+    }
+
+    private fun report() = diagnostics.report(oauthToken != null, diagnosticLocale())
+
+    private suspend fun diagnosticAction(export: Boolean) {
+        syncDiagnostics()
+        val snapshot = report()
+        if (snapshot.isBlank()) return
+        val labels = SoundCloudDiagnosticLabels(diagnosticLocale())
+        setting.putString("soundcloud_diagnostic_report", snapshot)
+        diagnosticStatus = if (export) {
+            val path = exportDiagnosticReport(snapshot)
+            if (path == null) labels.exportFailed else "${labels.exported} $path"
+        } else if (copyDiagnosticReport(snapshot)) labels.copied else labels.copyFailed
+    }
+
+    private inline fun <T> diagnosticCatching(stage: Stage, block: () -> T): Result<T> {
+        syncDiagnostics()
+        return try {
+            Result.success(diagnostics.observe(stage, block))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Result.failure(e)
+        }
+    }
+
+    private fun parseJson(body: String) = diagnostics.observe(Stage.JSON_DECODE) {
+        json.parseToJsonElement(body)
+    }
     private lateinit var setting: Settings
     private val json = Json { ignoreUnknownKeys = true }
     private var clientId = "tkIWLs4MIowq7bCXP80TOwx6DnDa7UPc"
@@ -55,19 +123,45 @@ class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
     private var oauthToken: String? = null
     private val hideSnip get() = setting.getBoolean("hide_snip") ?: false
 
-    override suspend fun getSettingItems(): List<Setting> = listOf(
-        SettingSwitch(
-            key = "hide_snip",
-            title = "Hide Preview-Only Tracks",
-            summary = "Hide tracks that only play a 30-second preview (Go+ tracks)",
-            defaultValue = false
+    override suspend fun getSettingItems(): List<Setting> {
+        syncDiagnostics()
+        val labels = SoundCloudDiagnosticLabels(diagnosticLocale())
+        val developer = mutableListOf<Setting>(
+            SettingSwitch(labels.mode, "soundcloud_diagnostics", labels.help, false)
         )
-    )
+        if (::setting.isInitialized && setting.getBoolean("soundcloud_diagnostics") == true) {
+            val snapshot = report()
+            setting.putString("soundcloud_diagnostic_report", snapshot)
+            developer.add(SettingTextInput(labels.report, "soundcloud_diagnostic_report",
+                diagnosticStatus ?: labels.reportHelp, snapshot))
+            developer.add(SettingOnClick(labels.copy, "soundcloud_copy_report", labels.copyHelp) { diagnosticAction(false) })
+            developer.add(SettingOnClick(labels.export, "soundcloud_export_report", labels.exportHelp) { diagnosticAction(true) })
+            developer.add(SettingOnClick(labels.reset, "soundcloud_reset_report", labels.resetHelp) {
+                syncDiagnostics()
+                diagnostics.reset()
+                setting.putString("soundcloud_diagnostic_report", report())
+                diagnosticStatus = labels.resetDone
+            })
+        } else if (::setting.isInitialized) {
+            diagnosticStatus = null
+            setting.putString("soundcloud_diagnostic_report", "")
+        }
+        return listOf(
+            SettingSwitch(
+                key = "hide_snip",
+                title = "Hide Preview-Only Tracks",
+                summary = "Hide tracks that only play a 30-second preview (Go+ tracks)",
+                defaultValue = false
+            ),
+            SettingCategory(labels.developer, "soundcloud_developer", developer)
+        )
+    }
 
     override fun setSettings(settings: Settings) {
         setting = settings
         oauthToken = settings.getString("auth_token")
         clientId = settings.getString("client_id") ?: clientId
+        syncDiagnostics()
     }
 
     override suspend fun onInitialize() {
@@ -75,19 +169,20 @@ class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
     }
 
     private suspend fun refreshClientId() {
-        runCatching {
-            val html = httpClient.newCall(
+        diagnosticCatching(Stage.CLIENT_REFRESH) {
+            val html = call(Stage.CLIENT_PAGE,
                 Request.Builder().url("https://soundcloud.com").build()
-            ).await().body?.string() ?: return
+            ).await().use { it.body?.string() } ?: return@diagnosticCatching null
             val scriptUrl = Regex("""<script[^>]+src="(https://a-v2\.sndcdn\.com/assets/[^"]+\.js)"""")
-                .findAll(html).lastOrNull()?.groupValues?.get(1) ?: return
-            val script = httpClient.newCall(
+                .findAll(html).lastOrNull()?.groupValues?.get(1) ?: return@diagnosticCatching null
+            val script = call(Stage.CLIENT_SCRIPT,
                 Request.Builder().url(scriptUrl).build()
-            ).await().body?.string() ?: return
+            ).await().use { it.body?.string() } ?: return@diagnosticCatching null
             val id = Regex("""client_id\s*:\s*"([a-zA-Z0-9]+)"""")
-                .find(script)?.groupValues?.get(1) ?: return
+                .find(script)?.groupValues?.get(1) ?: return@diagnosticCatching null
             clientId = id
             setting.putString("client_id", id)
+            id
         }
     }
 
@@ -112,11 +207,11 @@ class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
             oauthToken = token
             setting.putString("auth_token", token)
 
-            val body = httpClient.newCall(
+            val body = call(Stage.LOGIN,
                 Request.Builder().url("https://api-v2.soundcloud.com/me?client_id=$clientId")
                     .withAuth().build()
-            ).await().body?.string() ?: return null
-            val root = json.parseToJsonElement(body).jsonObject
+            ).await().use { it.body?.string() } ?: return null
+            val root = parseJson(body).jsonObject
             val user = User(
                 id = root["id"]!!.jsonPrimitive.long.toString(),
                 name = root["username"]!!.jsonPrimitive.content,
@@ -140,12 +235,12 @@ class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
         val token = oauthToken ?: return false
         val userId = currentUser?.id ?: return false
         val trackId = (item as? Track)?.id ?: return false
-        val response = httpClient.newCall(
+        val code = call(Stage.LIKE_CHECK,
             Request.Builder()
                 .url("https://api-v2.soundcloud.com/users/$userId/track_likes/$trackId?client_id=$clientId")
                 .header("Authorization", "OAuth $token").build()
-        ).await()
-        return response.code == 200
+        ).await().use { it.code }
+        return code == 200
     }
 
     override suspend fun likeItem(item: EchoMediaItem, shouldLike: Boolean) {
@@ -158,7 +253,7 @@ class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
                 .put("".toRequestBody("application/json".toMediaType())).build()
         else
             Request.Builder().url(url).header("Authorization", "OAuth $token").delete().build()
-        httpClient.newCall(request).await()
+        call(Stage.LIKE_WRITE, request).await().close()
     }
 
     // ---- FOLLOW ----
@@ -166,12 +261,12 @@ class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
     override suspend fun isFollowing(item: EchoMediaItem): Boolean {
         val token = oauthToken ?: return false
         val artistId = (item as? Artist)?.id ?: return false
-        val response = httpClient.newCall(
+        val code = call(Stage.FOLLOW_CHECK,
             Request.Builder()
                 .url("https://api-v2.soundcloud.com/me/followings/$artistId?client_id=$clientId")
                 .header("Authorization", "OAuth $token").build()
-        ).await()
-        return response.code == 200
+        ).await().use { it.code }
+        return code == 200
     }
 
     override suspend fun followItem(item: EchoMediaItem, shouldFollow: Boolean) {
@@ -183,16 +278,16 @@ class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
                 .put("".toRequestBody("application/json".toMediaType())).build()
         else
             Request.Builder().url(url).header("Authorization", "OAuth $token").delete().build()
-        httpClient.newCall(request).await()
+        call(Stage.FOLLOW_WRITE, request).await().close()
     }
 
     override suspend fun getFollowersCount(item: EchoMediaItem): Long? {
         val artistId = (item as? Artist)?.id ?: return null
-        val body = httpClient.newCall(
+        val body = call(Stage.FOLLOWERS,
             Request.Builder()
                 .url("https://api-v2.soundcloud.com/users/$artistId?client_id=$clientId").build()
-        ).await().body?.string() ?: return null
-        return json.parseToJsonElement(body).jsonObject["followers_count"]?.jsonPrimitive?.longOrNull
+        ).await().use { it.body?.string() } ?: return null
+        return parseJson(body).jsonObject["followers_count"]?.jsonPrimitive?.longOrNull
     }
 
     // ---- HOME FEED ----
@@ -201,14 +296,14 @@ class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
         val shelves = mutableListOf<Shelf>()
 
         if (oauthToken != null) {
-            runCatching {
-                val body = httpClient.newCall(
+            diagnosticCatching(Stage.HOME_SECTION) {
+                val body = call(Stage.HOME_HISTORY,
                     Request.Builder()
                         .url("https://api-v2.soundcloud.com/me/play-history/tracks?client_id=$clientId&limit=10")
                         .withAuth().build()
-                ).await().body?.string()
+                ).await().use { it.body?.string() }
                 if (!body.isNullOrBlank()) {
-                    val tracks = json.parseToJsonElement(body).jsonObject["collection"]!!
+                    val tracks = parseJson(body).jsonObject["collection"]!!
                         .jsonArray.mapNotNull { it.jsonObject["track"]?.jsonObject?.toTrack() }
                         .filter { !hideSnip || !it.extras.containsKey("snip") }
                     if (tracks.isNotEmpty())
@@ -216,14 +311,14 @@ class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
                 }
             }
 
-            runCatching {
-                val body = httpClient.newCall(
+            diagnosticCatching(Stage.HOME_SECTION) {
+                val body = call(Stage.HOME_STREAM,
                     Request.Builder()
                         .url("https://api-v2.soundcloud.com/stream?client_id=$clientId&limit=20")
                         .withAuth().build()
-                ).await().body?.string()
+                ).await().use { it.body?.string() }
                 if (!body.isNullOrBlank()) {
-                    val tracks = json.parseToJsonElement(body).jsonObject["collection"]!!
+                    val tracks = parseJson(body).jsonObject["collection"]!!
                         .jsonArray.mapNotNull {
                             val obj = it.jsonObject
                             val track = obj["track"]?.jsonObject
@@ -236,14 +331,14 @@ class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
             }
         }
 
-        runCatching {
-            val body = httpClient.newCall(
+        diagnosticCatching(Stage.HOME_SECTION) {
+            val body = call(Stage.HOME_CHARTS,
                 Request.Builder()
                     .url("https://api-v2.soundcloud.com/charts?kind=trending&genre=soundcloud:genres:all-music&client_id=$clientId&limit=20")
                     .build()
-            ).await().body?.string()
+            ).await().use { it.body?.string() }
             if (!body.isNullOrBlank()) {
-                val tracks = json.parseToJsonElement(body).jsonObject["collection"]!!
+                val tracks = parseJson(body).jsonObject["collection"]!!
                     .jsonArray.mapNotNull { it.jsonObject["track"]?.jsonObject?.toTrack() }
                     .filter { !hideSnip || !it.extras.containsKey("snip") }
                 if (tracks.isNotEmpty())
@@ -261,14 +356,14 @@ class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
         val userId = currentUser?.id ?: return listOf<Shelf>().toFeed()
         val shelves = mutableListOf<Shelf>()
 
-        runCatching {
-            val body = httpClient.newCall(
+        diagnosticCatching(Stage.LIBRARY_SECTION) {
+            val body = call(Stage.LIBRARY_LIKES,
                 Request.Builder()
                     .url("https://api-v2.soundcloud.com/users/$userId/track_likes?client_id=$clientId&limit=20")
                     .header("Authorization", "OAuth $token").build()
-            ).await().body?.string()
+            ).await().use { it.body?.string() }
             if (!body.isNullOrBlank()) {
-                val tracks = json.parseToJsonElement(body).jsonObject["collection"]!!
+                val tracks = parseJson(body).jsonObject["collection"]!!
                     .jsonArray.mapNotNull {
                         val obj = it.jsonObject
                         obj["track"]?.jsonObject?.toTrack()
@@ -279,15 +374,15 @@ class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
             }
         }
 
-        runCatching {
-            val body = httpClient.newCall(
+        diagnosticCatching(Stage.LIBRARY_SECTION) {
+            val body = call(Stage.LIBRARY_PLAYLISTS,
                 Request.Builder()
                     .url("https://api-v2.soundcloud.com/users/$userId/playlists_without_albums?client_id=$clientId&limit=20")
                     .header("Authorization", "OAuth $token").build()
-            ).await().body?.string()
+            ).await().use { it.body?.string() }
             if (!body.isNullOrBlank()) {
-                val playlists = json.parseToJsonElement(body).jsonObject["collection"]!!
-                    .jsonArray.mapNotNull { runCatching { it.jsonObject.toPlaylist() }.getOrNull() }
+                val playlists = parseJson(body).jsonObject["collection"]!!
+                    .jsonArray.mapNotNull { diagnosticCatching(Stage.PLAYLIST_PARSE) { it.jsonObject.toPlaylist() }.getOrNull() }
                 if (playlists.isNotEmpty())
                     shelves.add(Shelf.Lists.Items(
                         id = "playlists", title = "Playlists",
@@ -303,13 +398,13 @@ class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
 
     override suspend fun quickSearch(query: String): List<QuickSearchItem> {
         if (query.isBlank()) return emptyList()
-        val body = httpClient.newCall(
+        val body = call(Stage.SEARCH_SUGGESTIONS,
             Request.Builder()
                 .url("https://api-v2.soundcloud.com/search/autocomplete?q=$query&client_id=$clientId&limit=5")
                 .build()
-        ).await().body?.string() ?: return emptyList()
-        return runCatching {
-            json.parseToJsonElement(body).jsonObject["collection"]!!.jsonArray
+        ).await().use { it.body?.string() } ?: return emptyList()
+        return diagnosticCatching(Stage.SEARCH_SECTION) {
+            parseJson(body).jsonObject["collection"]!!.jsonArray
                 .mapNotNull { it.jsonObject["output"]?.jsonPrimitive?.contentOrNull }
                 .map { QuickSearchItem.Query(it, false) }
         }.getOrDefault(emptyList())
@@ -320,30 +415,30 @@ class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
     override suspend fun loadSearchFeed(query: String): Feed<Shelf> {
         val shelves = mutableListOf<Shelf>()
 
-        runCatching {
-            val body = httpClient.newCall(
+        diagnosticCatching(Stage.SEARCH_SECTION) {
+            val body = call(Stage.SEARCH_TRACKS,
                 Request.Builder()
                     .url("https://api-v2.soundcloud.com/search/tracks?q=$query&client_id=$clientId&limit=20")
                     .build()
-            ).await().body?.string()
+            ).await().use { it.body?.string() }
             if (!body.isNullOrBlank()) {
-                val tracks = json.parseToJsonElement(body).jsonObject["collection"]!!
-                    .jsonArray.mapNotNull { runCatching { it.jsonObject.toTrack() }.getOrNull() }
+                val tracks = parseJson(body).jsonObject["collection"]!!
+                    .jsonArray.mapNotNull { diagnosticCatching(Stage.TRACK_PARSE) { it.jsonObject.toTrack() }.getOrNull() }
                     .filter { !hideSnip || !it.extras.containsKey("snip") }
                 if (tracks.isNotEmpty())
                     shelves.add(Shelf.Lists.Tracks(id = "search_tracks", title = "Tracks", list = tracks))
             }
         }
 
-        runCatching {
-            val body = httpClient.newCall(
+        diagnosticCatching(Stage.SEARCH_SECTION) {
+            val body = call(Stage.SEARCH_PLAYLISTS,
                 Request.Builder()
                     .url("https://api-v2.soundcloud.com/search/playlists?q=$query&client_id=$clientId&limit=10")
                     .build()
-            ).await().body?.string()
+            ).await().use { it.body?.string() }
             if (!body.isNullOrBlank()) {
-                val playlists = json.parseToJsonElement(body).jsonObject["collection"]!!
-                    .jsonArray.mapNotNull { runCatching { it.jsonObject.toPlaylist() }.getOrNull() }
+                val playlists = parseJson(body).jsonObject["collection"]!!
+                    .jsonArray.mapNotNull { diagnosticCatching(Stage.PLAYLIST_PARSE) { it.jsonObject.toPlaylist() }.getOrNull() }
                 if (playlists.isNotEmpty())
                     shelves.add(Shelf.Lists.Items(
                         id = "search_playlists", title = "Playlists",
@@ -352,15 +447,15 @@ class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
             }
         }
 
-        runCatching {
-            val body = httpClient.newCall(
+        diagnosticCatching(Stage.SEARCH_SECTION) {
+            val body = call(Stage.SEARCH_USERS,
                 Request.Builder()
                     .url("https://api-v2.soundcloud.com/search/users?q=$query&client_id=$clientId&limit=10")
                     .build()
-            ).await().body?.string()
+            ).await().use { it.body?.string() }
             if (!body.isNullOrBlank()) {
-                val artists = json.parseToJsonElement(body).jsonObject["collection"]!!
-                    .jsonArray.mapNotNull { runCatching { it.jsonObject.toArtist() }.getOrNull() }
+                val artists = parseJson(body).jsonObject["collection"]!!
+                    .jsonArray.mapNotNull { diagnosticCatching(Stage.ARTIST_PARSE) { it.jsonObject.toArtist() }.getOrNull() }
                 if (artists.isNotEmpty())
                     shelves.add(Shelf.Lists.Items(
                         id = "search_users", title = "Users",
@@ -375,11 +470,11 @@ class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
     // ---- ARTIST ----
 
     override suspend fun loadArtist(artist: Artist): Artist {
-        val body = httpClient.newCall(
+        val body = call(Stage.ARTIST,
             Request.Builder()
                 .url("https://api-v2.soundcloud.com/users/${artist.id}?client_id=$clientId").build()
-        ).await().body?.string() ?: return artist
-        val root = json.parseToJsonElement(body).jsonObject
+        ).await().use { it.body?.string() } ?: return artist
+        val root = parseJson(body).jsonObject
         return Artist(
             id = artist.id,
             name = root["username"]!!.jsonPrimitive.content,
@@ -393,28 +488,28 @@ class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
     override suspend fun loadFeed(artist: Artist): Feed<Shelf> {
         val shelves = mutableListOf<Shelf>()
 
-        runCatching {
-            val body = httpClient.newCall(
+        diagnosticCatching(Stage.ARTIST_SECTION) {
+            val body = call(Stage.ARTIST_TRACKS,
                 Request.Builder()
                     .url("https://api-v2.soundcloud.com/users/${artist.id}/tracks?client_id=$clientId&limit=20").build()
-            ).await().body?.string()
+            ).await().use { it.body?.string() }
             if (!body.isNullOrBlank()) {
-                val tracks = json.parseToJsonElement(body).jsonObject["collection"]!!
-                    .jsonArray.mapNotNull { runCatching { it.jsonObject.toTrack() }.getOrNull() }
+                val tracks = parseJson(body).jsonObject["collection"]!!
+                    .jsonArray.mapNotNull { diagnosticCatching(Stage.TRACK_PARSE) { it.jsonObject.toTrack() }.getOrNull() }
                     .filter { !hideSnip || !it.extras.containsKey("snip") }
                 if (tracks.isNotEmpty())
                     shelves.add(Shelf.Lists.Tracks(id = "artist_tracks", title = "Tracks", list = tracks))
             }
         }
 
-        runCatching {
-            val body = httpClient.newCall(
+        diagnosticCatching(Stage.ARTIST_SECTION) {
+            val body = call(Stage.ARTIST_PLAYLISTS,
                 Request.Builder()
                     .url("https://api-v2.soundcloud.com/users/${artist.id}/playlists_without_albums?client_id=$clientId&limit=10").build()
-            ).await().body?.string()
+            ).await().use { it.body?.string() }
             if (!body.isNullOrBlank()) {
-                val playlists = json.parseToJsonElement(body).jsonObject["collection"]!!
-                    .jsonArray.mapNotNull { runCatching { it.jsonObject.toPlaylist() }.getOrNull() }
+                val playlists = parseJson(body).jsonObject["collection"]!!
+                    .jsonArray.mapNotNull { diagnosticCatching(Stage.PLAYLIST_PARSE) { it.jsonObject.toPlaylist() }.getOrNull() }
                 if (playlists.isNotEmpty())
                     shelves.add(Shelf.Lists.Items(
                         id = "artist_playlists", title = "Playlists",
@@ -431,12 +526,12 @@ class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
     override suspend fun loadPlaylist(playlist: Playlist): Playlist = playlist
 
     override suspend fun loadTracks(playlist: Playlist): Feed<Track> {
-        val body = httpClient.newCall(
+        val body = call(Stage.PLAYLIST,
             Request.Builder()
                 .url("https://api-v2.soundcloud.com/playlists/${playlist.id}?client_id=$clientId&representation=full").build()
-        ).await().body?.string()
+        ).await().use { it.body?.string() }
         if (body.isNullOrBlank()) return listOf<Track>().toFeed()
-        val root = json.parseToJsonElement(body).jsonObject
+        val root = parseJson(body).jsonObject
         val trackIds = root["tracks"]?.jsonArray?.mapNotNull {
             it.jsonObject["id"]?.jsonPrimitive?.longOrNull?.toString()
         } ?: return listOf<Track>().toFeed()
@@ -444,13 +539,13 @@ class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
         if (trackIds.isEmpty()) return listOf<Track>().toFeed()
 
         val idsParam = trackIds.take(50).joinToString(",")
-        val tracksBody = httpClient.newCall(
+        val tracksBody = call(Stage.PLAYLIST_TRACKS,
             Request.Builder()
                 .url("https://api-v2.soundcloud.com/tracks?ids=$idsParam&client_id=$clientId").build()
-        ).await().body?.string() ?: return listOf<Track>().toFeed()
+        ).await().use { it.body?.string() } ?: return listOf<Track>().toFeed()
 
-        val tracks = json.parseToJsonElement(tracksBody).jsonArray
-            .mapNotNull { runCatching { it.jsonObject.toTrack() }.getOrNull() }
+        val tracks = parseJson(tracksBody).jsonArray
+            .mapNotNull { diagnosticCatching(Stage.TRACK_PARSE) { it.jsonObject.toTrack() }.getOrNull() }
             .filter { !hideSnip || !it.extras.containsKey("snip") }
         return tracks.toFeed()
     }
@@ -472,13 +567,13 @@ class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
 
     override suspend fun loadTracks(radio: Radio): Feed<Track> {
         val seedId = radio.extras["seed_id"] ?: radio.id
-        val body = httpClient.newCall(
+        val body = call(Stage.RADIO,
             Request.Builder()
                 .url("https://api-v2.soundcloud.com/tracks/$seedId/related?client_id=$clientId&limit=20").build()
-        ).await().body?.string()
+        ).await().use { it.body?.string() }
         if (body.isNullOrBlank()) return listOf<Track>().toFeed()
-        val tracks = json.parseToJsonElement(body).jsonObject["collection"]!!
-            .jsonArray.mapNotNull { runCatching { it.jsonObject.toTrack() }.getOrNull() }
+        val tracks = parseJson(body).jsonObject["collection"]!!
+            .jsonArray.mapNotNull { diagnosticCatching(Stage.TRACK_PARSE) { it.jsonObject.toTrack() }.getOrNull() }
             .filter { !hideSnip || !it.extras.containsKey("snip") }
         return tracks.toFeed()
     }
@@ -488,15 +583,18 @@ class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient,
     override suspend fun loadTrack(track: Track, isDownload: Boolean): Track = track
 
     override suspend fun loadStreamableMedia(streamable: Streamable, isDownload: Boolean): Streamable.Media {
-        val url = "${streamable.id}?client_id=$clientId"
-        val builder = Request.Builder().url(url)
-        oauthToken?.let { builder.header("Authorization", "OAuth $it") }
-        val body = httpClient.newCall(builder.build()).await().body?.string()
-        if (body.isNullOrBlank()) throw Exception("Empty stream response")
-        val streamUrl = json.parseToJsonElement(body).jsonObject["url"]!!.jsonPrimitive.content
-        val isHls = streamable.id.contains("hls")
-        return if (isHls) streamUrl.toServerMedia(type = Streamable.SourceType.HLS)
-        else streamUrl.toServerMedia()
+        syncDiagnostics()
+        return diagnostics.observe(Stage.STREAM_RESOLVE) {
+            val url = "${streamable.id}?client_id=$clientId"
+            val builder = Request.Builder().url(url)
+            oauthToken?.let { builder.header("Authorization", "OAuth $it") }
+            val body = call(Stage.STREAM, builder.build()).await().use { it.body?.string() }
+            if (body.isNullOrBlank()) throw Exception("Empty stream response")
+            val streamUrl = parseJson(body).jsonObject["url"]!!.jsonPrimitive.content
+            val isHls = streamable.id.contains("hls")
+            if (isHls) streamUrl.toServerMedia(type = Streamable.SourceType.HLS)
+            else streamUrl.toServerMedia()
+        }
     }
 
     override suspend fun loadFeed(track: Track): Feed<Shelf>? = null
