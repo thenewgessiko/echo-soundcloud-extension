@@ -3,7 +3,7 @@
 SoundCloud provider for Echo, maintained by [TheNewGessiko](https://github.com/thenewgessiko).
 The provider ID and original playback and metadata behavior are preserved.
 
-## Stable — v1.0.0
+## Development preview — v1.0.1-dev.1
 
 - Opt-in **Developer → Diagnostic Mode (DEV)**, disabled by default.
 - Tracks HTTP calls, status codes, latency (including response consumption), actual HTTP exchanges, additional exchanges (retries/redirects), network errors and cancellations.
