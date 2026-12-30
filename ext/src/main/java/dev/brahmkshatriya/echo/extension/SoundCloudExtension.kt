@@ -40,12 +40,14 @@ import okhttp3.EventListener
 import dev.brahmkshatriya.echo.common.settings.SettingSwitch
 import dev.brahmkshatriya.echo.common.settings.Settings
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.longOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -585,13 +587,21 @@ open class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient
     override suspend fun loadStreamableMedia(streamable: Streamable, isDownload: Boolean): Streamable.Media {
         syncDiagnostics()
         return diagnostics.observe(Stage.STREAM_RESOLVE) {
-            val url = "${streamable.id}?client_id=$clientId"
+            val url = streamable.id.toHttpUrlOrNull()?.newBuilder()
+                ?.apply {
+                    removeAllQueryParameters("client_id")
+                    addQueryParameter("client_id", clientId)
+                }?.build() ?: throw IllegalArgumentException("Invalid SoundCloud stream URL")
             val builder = Request.Builder().url(url)
             oauthToken?.let { builder.header("Authorization", "OAuth $it") }
-            val body = call(Stage.STREAM, builder.build()).await().use { it.body?.string() }
-            if (body.isNullOrBlank()) throw Exception("Empty stream response")
-            val streamUrl = parseJson(body).jsonObject["url"]!!.jsonPrimitive.content
-            val isHls = streamable.id.contains("hls")
+            val response = call(Stage.STREAM, builder.build()).await()
+            val body = response.use { it.body?.string() }
+            if (!response.isSuccessful || body.isNullOrBlank())
+                throw IllegalStateException("SoundCloud stream request failed (HTTP ${response.code})")
+            val streamUrl = parseJson(body).jsonObject["url"]?.jsonPrimitive?.contentOrNull
+                ?.takeIf { it.isNotBlank() && it != "null" }
+                ?: throw IllegalStateException("SoundCloud stream response has no URL (HTTP ${response.code})")
+            val isHls = streamable.id.contains("/stream/hls")
             if (isHls) streamUrl.toServerMedia(type = Streamable.SourceType.HLS)
             else streamUrl.toServerMedia()
         }
@@ -613,29 +623,15 @@ open class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient
             cover = user["avatar_url"]?.jsonPrimitive?.contentOrNull?.toImageHolder()
         )
         val transcodings = this["media"]?.jsonObject?.get("transcodings")?.jsonArray
-        var streamUrl = ""
         val isSnip = this["policy"]?.jsonPrimitive?.contentOrNull == "SNIP"
-
-        transcodings?.forEach { t ->
-            val obj = t.jsonObject
-            val protocol = obj["format"]?.jsonObject?.get("protocol")?.jsonPrimitive?.contentOrNull
-            if (protocol == "progressive" && streamUrl.isEmpty())
-                streamUrl = obj["url"]!!.jsonPrimitive.content
-        }
-        if (streamUrl.isEmpty()) {
-            transcodings?.forEach { t ->
-                val obj = t.jsonObject
-                val protocol = obj["format"]?.jsonObject?.get("protocol")?.jsonPrimitive?.contentOrNull
-                if (protocol == "hls") streamUrl = obj["url"]!!.jsonPrimitive.content
-            }
-        }
+        val streamUrl = pickStreamUrl(transcodings)
 
         return Track(
             id = id, title = title, artists = listOf(artist),
             cover = artwork?.toImageHolder(), duration = duration,
             isLikeable = oauthToken != null,
             extras = if (isSnip) mapOf("snip" to "true") else emptyMap(),
-            streamables = if (streamUrl.isNotEmpty())
+            streamables = if (streamUrl != null)
                 listOf(Streamable.server(id = streamUrl, quality = 0))
             else emptyList()
         )
@@ -671,4 +667,24 @@ open class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient
             isFollowable = oauthToken != null
         )
     }
+}
+
+/**
+ * Picks a stream that SoundCloud can resolve. Progressive streams are preferred. Some HLS entries
+ * use the legacy `audio/mpegurl` type and answer 404, so HLS with an mp4 playlist comes next.
+ */
+internal fun pickStreamUrl(transcodings: JsonArray?): String? {
+    data class Candidate(val url: String, val protocol: String, val mimeType: String)
+    val candidates = transcodings.orEmpty().mapNotNull { element ->
+        val obj = element.jsonObject
+        val format = obj["format"]?.jsonObject
+        val url = obj["url"]?.jsonPrimitive?.contentOrNull
+            ?.takeIf { it.isNotBlank() && it != "null" }
+        val protocol = format?.get("protocol")?.jsonPrimitive?.contentOrNull
+        if (url == null || protocol == null) null
+        else Candidate(url, protocol, format["mime_type"]?.jsonPrimitive?.contentOrNull.orEmpty())
+    }
+    return candidates.firstOrNull { it.protocol == "progressive" }?.url
+        ?: candidates.firstOrNull { it.protocol == "hls" && !it.mimeType.contains("mpegurl", true) }?.url
+        ?: candidates.firstOrNull { it.protocol == "hls" }?.url
 }
