@@ -3,8 +3,11 @@
 SoundCloud provider for Echo, maintained by [TheNewGessiko](https://github.com/thenewgessiko).
 The provider ID and original playback and metadata behavior are preserved.
 
-## Development preview — v1.0.1-dev.3
+## Stable — v1.0.1
 
+- Fixed a crash (NullPointerException) when SoundCloud resolves an HLS-only track.
+- HLS stream selection prefers progressive audio, then MP4 HLS, then any HLS stream.
+- Stream sources show a readable name (SoundCloud) instead of a generic label.
 - Opt-in **Developer → Diagnostic Mode (DEV)**, disabled by default.
 - Tracks HTTP calls, status codes, latency (including response consumption), actual HTTP exchanges, additional exchanges (retries/redirects), network errors and cancellations.
 - Reports metadata parsing and stream-resolution observations with bounded recent events.
