@@ -45,6 +45,36 @@ class SoundCloudStreamTest {
         assertNull(pickStreamUrl(null))
     }
 
+    @Test fun streamChoiceUsesRealFormatName() {
+        val mp4Hls = json.parseToJsonElement(
+            """
+            [
+              {"url":"https://api/media/one/stream/hls","format":{"protocol":"hls","mime_type":"audio/mp4; codecs=\"mp4a.40.2\""}}
+            ]
+            """.trimIndent()
+        ) as kotlinx.serialization.json.JsonArray
+        assertEquals("SoundCloud AAC (HLS)", pickStream(mp4Hls)!!.title)
+
+        val progressive = json.parseToJsonElement(
+            """
+            [
+              {"url":"https://api/media/prog/stream/progressive","format":{"protocol":"progressive","mime_type":"audio/mpeg"}}
+            ]
+            """.trimIndent()
+        ) as kotlinx.serialization.json.JsonArray
+        assertEquals("SoundCloud MP3", pickStream(progressive)!!.title)
+
+        val legacyHls = json.parseToJsonElement(
+            """
+            [
+              {"url":"https://api/media/legacy/stream/hls","format":{"protocol":"hls","mime_type":"audio/mpegurl"}}
+            ]
+            """.trimIndent()
+        ) as kotlinx.serialization.json.JsonArray
+        assertEquals("SoundCloud HLS", pickStream(legacyHls)!!.title)
+        assertEquals("SoundCloud", streamTitle("other", "audio/ogg"))
+    }
+
     @Test fun missingUrlReturnsClearErrorInsteadOfNullPointer() = runBlocking {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/stream/hls") { exchange ->

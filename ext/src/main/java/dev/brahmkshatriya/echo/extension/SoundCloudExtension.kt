@@ -624,15 +624,15 @@ open class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient
         )
         val transcodings = this["media"]?.jsonObject?.get("transcodings")?.jsonArray
         val isSnip = this["policy"]?.jsonPrimitive?.contentOrNull == "SNIP"
-        val streamUrl = pickStreamUrl(transcodings)
+        val stream = pickStream(transcodings)
 
         return Track(
             id = id, title = title, artists = listOf(artist),
             cover = artwork?.toImageHolder(), duration = duration,
             isLikeable = oauthToken != null,
             extras = if (isSnip) mapOf("snip" to "true") else emptyMap(),
-            streamables = if (streamUrl != null)
-                listOf(Streamable.server(id = streamUrl, quality = 0))
+            streamables = if (stream != null)
+                listOf(Streamable.server(id = stream.url, quality = 0, title = stream.title))
             else emptyList()
         )
     }
@@ -673,8 +673,19 @@ open class SoundCloudExtension : ExtensionClient, QuickSearchClient, TrackClient
  * Picks a stream that SoundCloud can resolve. Progressive streams are preferred. Some HLS entries
  * use the legacy `audio/mpegurl` type and answer 404, so HLS with an mp4 playlist comes next.
  */
-internal fun pickStreamUrl(transcodings: JsonArray?): String? {
-    data class Candidate(val url: String, val protocol: String, val mimeType: String)
+internal data class StreamChoice(val url: String, val protocol: String, val mimeType: String) {
+    val title: String
+        get() = streamTitle(protocol, mimeType)
+}
+
+internal fun streamTitle(protocol: String, mimeType: String): String = when {
+    protocol == "progressive" && mimeType.contains("mpeg", true) -> "SoundCloud MP3"
+    mimeType.contains("mp4", true) -> "SoundCloud AAC (HLS)"
+    protocol == "hls" -> "SoundCloud HLS"
+    else -> "SoundCloud"
+}
+
+internal fun pickStream(transcodings: JsonArray?): StreamChoice? {
     val candidates = transcodings.orEmpty().mapNotNull { element ->
         val obj = element.jsonObject
         val format = obj["format"]?.jsonObject
@@ -682,9 +693,11 @@ internal fun pickStreamUrl(transcodings: JsonArray?): String? {
             ?.takeIf { it.isNotBlank() && it != "null" }
         val protocol = format?.get("protocol")?.jsonPrimitive?.contentOrNull
         if (url == null || protocol == null) null
-        else Candidate(url, protocol, format["mime_type"]?.jsonPrimitive?.contentOrNull.orEmpty())
+        else StreamChoice(url, protocol, format["mime_type"]?.jsonPrimitive?.contentOrNull.orEmpty())
     }
-    return candidates.firstOrNull { it.protocol == "progressive" }?.url
-        ?: candidates.firstOrNull { it.protocol == "hls" && !it.mimeType.contains("mpegurl", true) }?.url
-        ?: candidates.firstOrNull { it.protocol == "hls" }?.url
+    return candidates.firstOrNull { it.protocol == "progressive" }
+        ?: candidates.firstOrNull { it.protocol == "hls" && !it.mimeType.contains("mpegurl", true) }
+        ?: candidates.firstOrNull { it.protocol == "hls" }
 }
+
+internal fun pickStreamUrl(transcodings: JsonArray?): String? = pickStream(transcodings)?.url

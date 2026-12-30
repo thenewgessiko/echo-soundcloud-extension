@@ -11,7 +11,7 @@ import javax.net.ssl.SSLException
 /** Per-extension, opt-in and bounded. Only fixed labels and numeric metrics enter the report. */
 internal class SoundCloudDiagnostics(private val clock: () -> Long = System::nanoTime) {
     companion object {
-        const val VERSION = "v1.0.1-dev.1"
+        const val VERSION = "v1.0.1-dev.2"
         const val LIMIT = 200
     }
     enum class Stage {
