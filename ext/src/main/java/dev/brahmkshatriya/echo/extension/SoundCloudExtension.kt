@@ -678,12 +678,7 @@ internal data class StreamChoice(val url: String, val protocol: String, val mime
         get() = streamTitle(protocol, mimeType)
 }
 
-internal fun streamTitle(protocol: String, mimeType: String): String = when {
-    protocol == "progressive" && mimeType.contains("mpeg", true) -> "SoundCloud MP3"
-    mimeType.contains("mp4", true) -> "SoundCloud AAC (HLS)"
-    protocol == "hls" -> "SoundCloud HLS"
-    else -> "SoundCloud"
-}
+internal fun streamTitle(protocol: String, mimeType: String): String = "SoundCloud"
 
 internal fun pickStream(transcodings: JsonArray?): StreamChoice? {
     val candidates = transcodings.orEmpty().mapNotNull { element ->

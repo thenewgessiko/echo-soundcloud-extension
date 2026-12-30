@@ -53,7 +53,7 @@ class SoundCloudStreamTest {
             ]
             """.trimIndent()
         ) as kotlinx.serialization.json.JsonArray
-        assertEquals("SoundCloud AAC (HLS)", pickStream(mp4Hls)!!.title)
+        assertEquals("SoundCloud", pickStream(mp4Hls)!!.title)
 
         val progressive = json.parseToJsonElement(
             """
@@ -62,7 +62,7 @@ class SoundCloudStreamTest {
             ]
             """.trimIndent()
         ) as kotlinx.serialization.json.JsonArray
-        assertEquals("SoundCloud MP3", pickStream(progressive)!!.title)
+        assertEquals("SoundCloud", pickStream(progressive)!!.title)
 
         val legacyHls = json.parseToJsonElement(
             """
@@ -71,7 +71,7 @@ class SoundCloudStreamTest {
             ]
             """.trimIndent()
         ) as kotlinx.serialization.json.JsonArray
-        assertEquals("SoundCloud HLS", pickStream(legacyHls)!!.title)
+        assertEquals("SoundCloud", pickStream(legacyHls)!!.title)
         assertEquals("SoundCloud", streamTitle("other", "audio/ogg"))
     }
 
